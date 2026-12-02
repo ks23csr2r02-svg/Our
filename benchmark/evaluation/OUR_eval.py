@@ -3,7 +3,8 @@ import os
 
 sys.path.append('../')
 
-from logparser.PIPLUP import LogParser
+# from logparser.PIPLUP import LogParser
+from logparser.PIPLUP.PIPLUP_With_Corrections_at_end import LogParser
 import argparse
 from evaluation.utils.evaluator_main import evaluator, prepare_results
 from evaluation.utils.postprocess import post_average
