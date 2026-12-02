@@ -1,5 +1,6 @@
 import regex as re
 import os
+import json
 import numpy as np
 import pandas as pd
 import hashlib
@@ -25,16 +26,17 @@ class Logcluster:
         self.templateList = [correct_single_template(' '.join(logTemplate))]
         self.br_thresh = br_thresh
         self.hit_time = 1
-    
+        self.pinned_template = None   # NEW: when set, this is the template used for output
+
     def seqSimilarity(self, seq1, seq2):
         sim = 0
         for t1, t2 in zip(seq1, seq2):
             if t1 == t2 or '<*>' in t1: sim += 1
         return sim/len(seq1)
-    
+
     def updateSequence(self, seq):
-        # Has new token? 
-        for path in self.pathList: 
+        # Has new token?
+        for path in self.pathList:
             new_token = False
             for pos, token in enumerate(seq):
                 if token != path[pos] and '<*>' not in self.pathList[0][pos]:
@@ -65,7 +67,7 @@ class Logcluster:
                         char = t2[i]
                         if char not in path_delimiters: break
                         flag = True
-                        if t1[i] != char: 
+                        if t1[i] != char:
                             flag = False
                             break
                         if flag: head += char
@@ -74,28 +76,28 @@ class Logcluster:
                         char = t2[-i-1]
                         if char not in path_delimiters: break
                         flag = True
-                        if t1[-i-1] != char: 
+                        if t1[-i-1] != char:
                             flag = False
                             break
                         if flag: tail = char + tail
                         else: break
                     var = head + var + tail
-                    
+
                     # Update all lists
                     for p in self.pathList: p[pos] = var
-        
-        # Clean the list 
+
+        # Clean the list
         self.pathList = np.unique(self.pathList, axis=0).tolist()
         # Update the template list
         self.templateList = [correct_single_template(' '.join(t)) for t in self.pathList]
-        
-        return True
 
+        return True
 
 
 class LogParser:
     def __init__(self, log_format, indir='./', outdir='./result/', hit_limit=385, merge=True, preprocess=True,
-                 br_thresh=2, sim_thresh='default', keep_para=False):
+                 br_thresh=2, sim_thresh='default', keep_para=False,
+                 template_rules=None, rules_file=None, rules_check_every=1000):
 
         """
         Attributes
@@ -106,6 +108,10 @@ class LogParser:
             maxChild : max number of children of an internal node
             logName : the name of the input file containing raw log messages
             savePath : the output path stores the file containing structured logs
+
+            template_rules : dict {old_template: new_template} applied (and pinned) during parsing
+            rules_file : optional JSON file with the same mapping; re-read while parsing
+            rules_check_every : how many log lines between checks of rules_file
         """
         self.path = indir
         if sim_thresh == 'default':
@@ -114,8 +120,8 @@ class LogParser:
                 2: (2-1)/2,
                 3: (3-1)/3,
                 4: (4-2)/4,
-                5: (5-2)/5, 
-                6: (6-3)/6, 
+                5: (5-2)/5,
+                6: (6-3)/6,
                 7: (7-3)/7,
                 8: (8-3)/8,
                 'others': 0.5
@@ -138,24 +144,121 @@ class LogParser:
         self.preprocess = preprocess
         self.merge = merge
 
+        # NEW: correction / pinning state
+        self.template_rules = dict(template_rules or {})
+        self.rules_file = rules_file
+        self.rules_check_every = int(rules_check_every)
+        self._rules_mtime = 0
+        self.pinned = []          # clusters that currently carry a pinned template
+        self.logCluL = []         # all clusters, kept after parse() so you can correct later
+
+    # ------------------------------------------------------------------
+    # NEW: template correction + pinning
+    # ------------------------------------------------------------------
+    def _lookup_rule(self, cluster):
+        """Return the replacement template for this cluster, or None.
+        A pinned cluster is matched on its pinned template, so you can correct a correction."""
+        current = [cluster.pinned_template] if cluster.pinned_template else cluster.templateList
+        for t in current:
+            new = self.template_rules.get(t)
+            if new and new != t:
+                return new
+        return None
+
+    def replace_template(self, cluster, new_template):
+        """Replace a cluster's template and pin it so later updates cannot undo it."""
+        tokens = new_template.split()
+        # Matching state is only touched when the token count is unchanged,
+        # because storage_tree is keyed by sequence length.
+        if len(tokens) == len(cluster.logTemplate):
+            cluster.logTemplate = list(tokens)
+            cluster.pathList = [list(tokens)]      # separate copy, updateSequence mutates in place
+        cluster.templateList = [new_template]
+        if cluster.pinned_template is None:
+            self.pinned.append(cluster)
+        cluster.pinned_template = new_template
+
+    def apply_rules(self, cluster):
+        """Call after a cluster is created or updated."""
+        if cluster.pinned_template is not None:
+            # updateSequence rebuilt templateList: put the pin back
+            cluster.templateList = [cluster.pinned_template]
+        # a pinned cluster can still be re-corrected by a newer rule
+        for _ in range(10):   # allows chains A->B->C, guards against cycles
+            new = self._lookup_rule(cluster)
+            if new is None:
+                break
+            self.replace_template(cluster, new)
+
+    def apply_rules_all(self):
+        """Sweep every cluster with the current rules. Returns the number of clusters changed."""
+        changed = 0
+        for c in self.logCluL:
+            before = c.pinned_template or tuple(c.templateList)
+            self.apply_rules(c)
+            after = c.pinned_template or tuple(c.templateList)
+            if before != after:
+                changed += 1
+        return changed
+
+    def restore_pins(self):
+        """mergeTemplates can overwrite templateList entries of any cluster; re-assert every pin."""
+        for c in self.pinned:
+            c.templateList = [c.pinned_template]
+
+    def reload_rules(self):
+        """Re-read rules_file if it changed, then sweep all clusters."""
+        if not self.rules_file or not os.path.exists(self.rules_file):
+            return
+        m = os.path.getmtime(self.rules_file)
+        if m == self._rules_mtime:
+            return
+        self._rules_mtime = m
+        try:
+            with open(self.rules_file, 'r') as f:
+                new_rules = json.load(f)
+        except Exception as e:
+            print('Could not read rules file ({}), keeping old rules'.format(e))
+            return
+        self.template_rules.update(new_rules)
+        n = self.apply_rules_all()
+        print('Reloaded rules: {} clusters corrected'.format(n))
+
+    def correct(self, new_rules, export=True):
+        """Add corrections after parsing and re-write the output files."""
+        self.template_rules.update(new_rules)
+        n = self.apply_rules_all()
+        self.restore_pins()
+        if export:
+            self.outputResult(self.logCluL)   # df_log is still in memory
+        return n
+
+    def dump_templates(self):
+        """Print current templates (use these strings as keys for your rules)."""
+        for c in self.logCluL:
+            tag = 'PINNED ' if c.pinned_template else ''
+            print('{}hits={:<6} {}'.format(tag, c.hit_time, c.pinned_template or c.templateList))
+
+    # ------------------------------------------------------------------
+
     def treeSearch(self, seq):
         retLogClust = None
-        
+
         # Find the frequent word
         constant = 'None'
         for token in self.shallow_tree.keys():
-            if token in seq: 
+            if token in seq:
                 constant = token
                 break
-        
+
         # Search on the second layer
         seqLen = len(seq)
-        
+
         if seqLen not in self.storage_tree[constant].keys():
             return retLogClust, constant, seq
         else:
             logClustL = self.storage_tree[constant][seqLen]
-        
+
         retLogClust, new_template = self.fastMatch(logClustL, seq)
 
         return retLogClust, constant, new_template
@@ -164,9 +267,9 @@ class LogParser:
         seqLen = len(logClust.logTemplate)
         # Default first token is None
         constant = 'None'
-        
-        for token in self.shallow_tree.keys(): 
-            if token in logClust.logTemplate: 
+
+        for token in self.shallow_tree.keys():
+            if token in logClust.logTemplate:
                 constant = token
                 break
 
@@ -176,7 +279,7 @@ class LogParser:
             self.storage_tree[constant][seqLen].append(logClust)
 
         self.shallow_tree[constant].append(logClust)
-        
+
         return constant
 
     #seq1 is template
@@ -185,11 +288,11 @@ class LogParser:
         simTokens = 0
         numOfPar = 0
         for token1, token2 in zip(seq1, seq2):
-            if '<*>' in token1 and not any(ch.isalnum() for ch in token1): 
+            if '<*>' in token1 and not any(ch.isalnum() for ch in token1):
                 numOfPar += 1
                 continue
             if token1 == token2:
-                simTokens += 1 
+                simTokens += 1
 
         retVal = float(simTokens) / len(seq1)
         return retVal, numOfPar
@@ -219,9 +322,9 @@ class LogParser:
 
         new_template = seq
         if maxSim >= st:
-            retLogClust = maxClust  
+            retLogClust = maxClust
             new_template = self.getTemplate(seq, retLogClust.logTemplate)
-            
+
         return retLogClust, new_template
 
     def getTemplate(self, seq1, seq2):
@@ -235,7 +338,7 @@ class LogParser:
                 retVal.append('<*>')
             i += 1
         return retVal
-    
+
     # Check whether template1 can describe template2 (template2 can be merged into template1)
     def templateMatches(self, template1, template2):
         parts = template1.split("<*>")
@@ -248,14 +351,16 @@ class LogParser:
             if idx == -1:
                 return False
             pos = idx + len(part)
-        
+
         regex_pattern = ".*?".join(re.escape(part) for part in parts)
-        
+
         # Add anchors to ensure the entire template2 string is matched
         regex_pattern = f"^{regex_pattern}$"
         return bool(re.fullmatch(regex_pattern, template2, re.DOTALL))
-    
+
     def outputResult(self, logClustL):
+        self.restore_pins()   # NEW: make sure pinned templates are what gets written
+
         log_templates = [0] * self.df_log.shape[0]
         log_templateids = [0] * self.df_log.shape[0]
 
@@ -263,12 +368,12 @@ class LogParser:
         # Use the templates
         for i, logClust in enumerate(logClustL):
             templates = logClust.templateList
-            
+
             if len(templates) == 1:
                 template_id = hashlib.md5(templates[0].encode('utf-8')).hexdigest()[0:8]
                 occurrence = len(logClust.logIDL)
                 for logID in logClust.logIDL:
-                    
+
                     logID -= 1
                     log_templates[logID] = templates[0]
                     log_templateids[logID] = template_id
@@ -307,7 +412,9 @@ class LogParser:
         self.df_log['EventId'] = log_templateids
         self.df_log['EventTemplate'] = log_templates
         if self.keep_para:
-            self.df_log["ParameterList"] = self.df_log.apply(self.get_parameter_list, axis=1) 
+            self.df_log["ParameterList"] = self.df_log.apply(self.get_parameter_list, axis=1)
+        if not os.path.exists(self.savePath):
+            os.makedirs(self.savePath)
         self.df_log.to_csv(os.path.join(self.savePath, self.logName + '_structured.csv'), index=False)
         df_event.to_csv(os.path.join(self.savePath, self.logName + '_templates.csv'), index=False, columns=["EventId", "EventTemplate", "Occurrences"])
 
@@ -332,28 +439,32 @@ class LogParser:
                     if self.jaccardSimilarity(t1, t2) < 0.6: continue
                     # t1 described by t2
                     if len(t1.split()) >= len(t2.split()):
-                        if self.templateMatches(t2, t1): 
+                        if self.templateMatches(t2, t1):
                             cluster.templateList[i] = t2
                             break
                     # t2 described by t1
                     if len(t1.split()) <= len(t2.split()):
-                        if self.templateMatches(t1, t2): 
+                        if self.templateMatches(t1, t2):
                             logClust.templateList[j] = t1
-    
+        self.restore_pins()   # NEW: merging must never overwrite a pinned template
+
     def parse(self, logName):
         print('Parsing file: ' + os.path.join(self.path, logName))
         #time_consumption = {'load_data': 0,'preprocess':0, 'tree_search':0, 'cluster_update':0, 'template_match':0}
         start_time = datetime.now()
         self.logName = logName
         logCluL = []
+        self.logCluL = logCluL     # NEW: keep a reference for later corrections
+        self.pinned = []           # NEW: reset pins for a fresh run
         self.load_data()
-        
+        self.reload_rules()        # NEW: pick up the rules file before the first line
+
         # Loading time
         #time_consumption['load_data'] = (datetime.now() - start_time).total_seconds()
         count = 0
         matched_types = []
         use_sequence = []
-        
+
         for idx, line in self.df_log.iterrows():
             #t1 = datetime.now()
             logID = line['LineId']
@@ -373,21 +484,22 @@ class LogParser:
             #t2 = datetime.now()
             # Preprocessing time
             #time_consumption['preprocess'] += (t2 - t1).total_seconds()
-            
+
             matchCluster, first_constant, newTemplate = self.treeSearch(logmessageL)
             #t1 = datetime.now()
             # Tree search time
             #time_consumption['tree_search'] += (t1 - t2).total_seconds()
-            
+
             #Match no existing log cluster
             if matchCluster is None:
                 newCluster = Logcluster(logTemplate=logmessageL, logIDL=[logID], br_thresh=self.br_thresh)
                 logCluL.append(newCluster)
                 constant = self.addSeqToPrefixTree(newCluster)
+                self.apply_rules(newCluster)                          # NEW
                 if self.merge:
                     self.mergeTemplates(newCluster, constant)
-                    
-            
+
+
             #Add the new log message to the existing cluster
             else:
                 # Increase the hit time
@@ -398,13 +510,13 @@ class LogParser:
                 oldTemplateList = matchCluster.templateList.copy()
                 matchCluster.logIDL.append(logID)
                 updated = matchCluster.updateSequence(logmessageL)
-                if (matchCluster.hit_time == self.hit_limit) and first_constant == 'None': 
+                if (matchCluster.hit_time == self.hit_limit) and first_constant == 'None':
                     # Find the first constant
                     for token in newTemplate:
                         if any(ch.isalnum() for ch in token):
                             constant = token
                             break
-                    
+
                     # Update the tree
                     # 1. Initialize the clusters
                     if constant in self.storage_tree.keys():
@@ -413,25 +525,28 @@ class LogParser:
                     else:
                         self.storage_tree[constant] = {len(logmessageL): []}
                         self.shallow_tree[constant] = []
-                    
+
                     # 2. remove the cluster from 'None' in both trees and update the other clusters
                     if constant != 'None':
                         # Find the clusters with the new constant
                         shallowTreeCopy = self.shallow_tree['None'].copy()
                         for cluster in self.shallow_tree['None']:
-                            if constant in cluster.logTemplate: 
+                            if constant in cluster.logTemplate:
                                 self.shallow_tree[constant].append(cluster)
                                 if len(cluster.logTemplate) in self.storage_tree[constant].keys():
                                     self.storage_tree[constant][len(cluster.logTemplate)].append(cluster)
                                 else:
                                     self.storage_tree[constant][len(cluster.logTemplate)] = [cluster]
-                                    
+
                                 index = self.storage_tree['None'][len(cluster.logTemplate)].index(cluster)
                                 self.storage_tree['None'][len(cluster.logTemplate)].pop(index)
                                 index = shallowTreeCopy.index(cluster)
                                 shallowTreeCopy.pop(index)
                         self.shallow_tree['None'] = shallowTreeCopy
-                    
+
+                # NEW: after the tree promotion, before merging
+                self.apply_rules(matchCluster)
+
                 if updated and self.merge:
                     self.mergeTemplates(matchCluster, constant, oldTemplateList)
             #t2 = datetime.now()
@@ -439,8 +554,14 @@ class LogParser:
             #time_consumption['cluster_update'] += (t2 - t1).total_seconds()
 
             count += 1
+            if count % self.rules_check_every == 0:
+                self.reload_rules()                                   # NEW
             if count % 1000 == 0 or count == len(self.df_log):
                 print('Processed {0:.1f}% of log lines.'.format(count * 100.0 / len(self.df_log)))
+
+        self.reload_rules()        # NEW: last chance for late edits to the rules file
+        self.apply_rules_all()     # NEW: catches clusters that never saw another line
+        self.restore_pins()
 
         # t1 = datetime.now()
         if not os.path.exists(self.savePath):
@@ -450,7 +571,7 @@ class LogParser:
         # t2 = datetime.now()
         # Template output time
         # time_consumption['template_match'] = (t2 - t1).total_seconds()
-        
+
         '''print("Time consumption breakdown (in seconds):")
         for key, value in time_consumption.items():
             print(f"  {key}: {value}.2f")'''
@@ -461,10 +582,10 @@ class LogParser:
     def load_data(self):
         headers, regex = self.generate_logformat_regex(self.log_format)
         self.df_log = self.log_to_dataframe(os.path.join(self.path, self.logName), regex, headers, self.log_format)
-    
+
 
     def log_to_dataframe(self, log_file, regex, headers, logformat):
-        """ Function to transform log file to dataframe 
+        """ Function to transform log file to dataframe
         """
         log_messages = []
         linecount = 0
@@ -514,3 +635,24 @@ class LogParser:
         return parameter_list
 
 
+if __name__ == '__main__':
+    log_format = '<Date> <Time> <Pid> <Level> <Component>: <Content>'   # adjust to your dataset
+
+    parser = LogParser(
+        log_format,
+        indir='./logs/',
+        outdir='./result/',
+        # 1) rules known before the run
+        template_rules={
+            'Deleting block <*> file /mnt/data/<*>': 'Deleting block <*> file <*>',
+        },
+        # 2) rules you can edit WHILE the parser runs (JSON: {"old template": "new template"})
+        rules_file='rules.json',
+        rules_check_every=1000,
+    )
+    parser.parse('HDFS_2k.log')
+
+    # 3) corrections AFTER the run (re-writes _structured.csv and _templates.csv)
+    parser.dump_templates()
+    parser.correct({'Moved block <*> to <*>': 'Moved block <*> to <*> <*>'})
+    parser.correct({'Moved block <*> to <*> <*>': 'Moved block <*> to <*>'})   # correcting a correction
