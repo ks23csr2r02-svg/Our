@@ -179,10 +179,13 @@ class LogParser:
         cluster.pinned_template = new_template
 
     def apply_rules(self, cluster):
-        """Call after a cluster is created or updated."""
-        if cluster.pinned_template is not None:
+        """Call only after a cluster is created or its templateList was rebuilt."""
+        pinned = cluster.pinned_template
+        if pinned is not None:
             # updateSequence rebuilt templateList: put the pin back
-            cluster.templateList = [cluster.pinned_template]
+            cluster.templateList = [pinned]
+        if not self.template_rules:
+            return                      # fast path: nothing to look up
         # a pinned cluster can still be re-corrected by a newer rule
         for _ in range(10):   # allows chains A->B->C, guards against cycles
             new = self._lookup_rule(cluster)
@@ -440,13 +443,15 @@ class LogParser:
                     # t1 described by t2
                     if len(t1.split()) >= len(t2.split()):
                         if self.templateMatches(t2, t1):
-                            cluster.templateList[i] = t2
+                            # NEW: never overwrite a pinned template (O(1) check, no restore pass)
+                            if cluster.pinned_template is None:
+                                cluster.templateList[i] = t2
                             break
                     # t2 described by t1
                     if len(t1.split()) <= len(t2.split()):
                         if self.templateMatches(t1, t2):
-                            logClust.templateList[j] = t1
-        self.restore_pins()   # NEW: merging must never overwrite a pinned template
+                            if logClust.pinned_template is None:
+                                logClust.templateList[j] = t1
 
     def parse(self, logName):
         print('Parsing file: ' + os.path.join(self.path, logName))
@@ -544,11 +549,12 @@ class LogParser:
                                 shallowTreeCopy.pop(index)
                         self.shallow_tree['None'] = shallowTreeCopy
 
-                # NEW: after the tree promotion, before merging
-                self.apply_rules(matchCluster)
-
-                if updated and self.merge:
-                    self.mergeTemplates(matchCluster, constant, oldTemplateList)
+                # NEW: templateList is only rebuilt when updateSequence returned True,
+                # so apply_rules (pin restore + rule lookup) is only needed then
+                if updated:
+                    self.apply_rules(matchCluster)
+                    if self.merge:
+                        self.mergeTemplates(matchCluster, constant, oldTemplateList)
             #t2 = datetime.now()
             # Cluster update time
             #time_consumption['cluster_update'] += (t2 - t1).total_seconds()
